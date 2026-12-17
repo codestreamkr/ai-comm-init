@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateSet("help", "check-env", "search", "smart-search", "get-page", "get-comments", "get-attachments", "get-child-pages", "get-descendant-pages", "get-labels", "get-history", "get-restrictions", "get-page-bundle", "save-page", "save-comments", "create-page", "update-page")]
+    [ValidateSet("help", "check-env", "search", "smart-search", "get-page", "get-comments", "get-attachments", "get-child-pages", "get-descendant-pages", "get-labels", "get-history", "get-restrictions", "get-page-bundle", "save-page", "save-comments", "create-page", "update-page", "check-body", "upload-attachment")]
     [string]$Command,
 
     [string]$Cql,
@@ -11,6 +11,7 @@ param(
     [string]$Space,
     [string]$Title,
     [string]$BodyFile,
+    [string]$File,
     [string]$OutDir,
     [int]$Start = 0,
     [int]$Limit = 25,
@@ -485,14 +486,18 @@ function Get-WikiHelp {
             [pscustomobject]@{ name = "save-page"; description = "페이지 원문 JSON 저장"; required = "-PageId"; optional = "-OutDir" },
             [pscustomobject]@{ name = "save-comments"; description = "페이지 코멘트 JSON 저장"; required = "-PageId"; optional = "-OutDir -Start -Limit -Expand" },
             [pscustomobject]@{ name = "create-page"; description = "페이지 생성 dry-run 또는 실제 생성"; required = "-Title -BodyFile"; optional = "-ParentId -Space -Representation -Write" },
-            [pscustomobject]@{ name = "update-page"; description = "페이지 수정 dry-run 또는 실제 반영"; required = "-PageId -BodyFile"; optional = "-Title -Representation -Write" }
+            [pscustomobject]@{ name = "update-page"; description = "페이지 수정 dry-run 또는 실제 반영"; required = "-PageId -BodyFile"; optional = "-Title -Representation -Write" },
+            [pscustomobject]@{ name = "check-body"; description = "storage 본문의 XML 구문과 Markdown 잔여 문법 검사"; required = "-BodyFile" },
+            [pscustomobject]@{ name = "upload-attachment"; description = "첨부 업로드 dry-run 또는 실제 업로드. 같은 이름이 있으면 갱신"; required = "-PageId -File"; optional = "-Write" }
         )
         examples = @(
             "wiki-api.ps1 get-comments -PageId 231796715",
             "wiki-api.ps1 get-attachments -PageId 231796715",
             "wiki-api.ps1 get-page-bundle -PageId 231796715",
             "wiki-api.ps1 save-comments -PageId 231796715",
-            "wiki-api.ps1 create-page -ParentId 349474638 -Title '직영몰 PG 고도화 최종 결정 요약' -BodyFile .\\work\\page-body.html -Write"
+            "wiki-api.ps1 create-page -ParentId 349474638 -Title '직영몰 PG 고도화 최종 결정 요약' -BodyFile .\\work\\page-body.html -Write",
+            "wiki-api.ps1 check-body -BodyFile .\\.wiki\\work\\order-flow\\body.storage.html",
+            "wiki-api.ps1 upload-attachment -PageId 231796715 -File .\\.wiki\\work\\order-flow\\order-flow-diagram-1.png"
         )
     }
 }
@@ -599,6 +604,148 @@ function Save-JsonFile {
 
     $Value | ConvertTo-Json -Depth 50 | Set-Content -LiteralPath $Path -Encoding utf8
 }
+
+function Test-WikiStorageBody {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+
+    $content = Get-Content -Raw -LiteralPath $Path -Encoding utf8
+    if ($null -eq $content) {
+        $content = ""
+    }
+    $issues = New-Object System.Collections.Generic.List[object]
+
+    # Storage format is an XHTML fragment with ac:/ri: prefixes and HTML entities.
+    $entities = [ordered]@{ nbsp = 160; ndash = 8211; mdash = 8212; hellip = 8230; lsquo = 8216; rsquo = 8217; ldquo = 8220; rdquo = 8221; middot = 183; bull = 8226; rarr = 8594; larr = 8592; times = 215; copy = 169; reg = 174 }
+    $entityDecl = ($entities.Keys | ForEach-Object { '<!ENTITY {0} "&#{1};">' -f $_, $entities[$_] }) -join ""
+    $prefix = '<!DOCTYPE root [' + $entityDecl + ']><root xmlns:ac="http://atlassian.com/content" xmlns:ri="http://atlassian.com/resource/identifier" xmlns:at="http://atlassian.com/template">'
+    $wrapped = $prefix + $content + "</root>"
+
+    $settings = New-Object System.Xml.XmlReaderSettings
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Parse
+    $settings.XmlResolver = $null
+    $reader = [System.Xml.XmlReader]::Create((New-Object System.IO.StringReader $wrapped), $settings)
+    try {
+        while ($reader.Read()) { }
+    }
+    catch {
+        $xmlError = $_.Exception
+        while ($null -ne $xmlError -and -not ($xmlError -is [System.Xml.XmlException])) {
+            $xmlError = $xmlError.InnerException
+        }
+        if ($null -eq $xmlError) {
+            throw
+        }
+
+        $column = $xmlError.LinePosition
+        if ($xmlError.LineNumber -eq 1) {
+            $column -= $prefix.Length
+        }
+        $issues.Add([pscustomobject]@{
+            type = "xml"
+            line = $xmlError.LineNumber
+            column = $column
+            text = $xmlError.Message
+        })
+    }
+    finally {
+        $reader.Dispose()
+    }
+
+    # Code macro bodies and inline code may contain Markdown or dots on purpose. Mask them and keep line numbers.
+    $masked = [regex]::Replace($content, '(?s)<!\[CDATA\[.*?\]\]>|<code>.*?</code>', { param($m) $m.Value -replace '[^\n]', ' ' })
+    $patterns = [ordered]@{
+        "heading" = '^\s*#{1,6}\s'
+        "bold" = '\*\*[^*\s][^*]*\*\*'
+        "code-fence" = '```'
+        "callout" = '\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]'
+        "footnote" = '\[\^[^\]\s]+\]'
+        "details" = '<(details|summary)\b'
+        "link" = '\]\([^)\s]+\)'
+        # A sentence must end with <br/> when another sentence follows in the same block.
+        "sentence-break" = '[가-힣]\.[ \t]+(?!<br|</)\S'
+    }
+    $lines = $masked -split "`n"
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        foreach ($key in $patterns.Keys) {
+            $match = [regex]::Match($lines[$i], $patterns[$key])
+            if ($match.Success) {
+                $issues.Add([pscustomobject]@{
+                    type = "markdown:$key"
+                    line = $i + 1
+                    column = $match.Index + 1
+                    text = $match.Value
+                })
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        file = $Path
+        valid = ($issues.Count -eq 0)
+        issues = $issues.ToArray()
+    }
+}
+
+function Find-WikiAttachment {
+    param(
+        [Parameter(Mandatory = $true)][string]$ContentId,
+        [Parameter(Mandatory = $true)][string]$FileName
+    )
+
+    $query = New-WikiQueryString ([ordered]@{
+        filename = $FileName
+        expand = "version"
+    })
+    $result = Invoke-WikiApi -Method "GET" -Path "/content/$ContentId/child/attachment$query"
+    return @($result.results | Where-Object { $_.title -eq $FileName })
+}
+
+function Invoke-WikiAttachmentUpload {
+    param(
+        [Parameter(Mandatory = $true)][string]$ContentId,
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string]$AttachmentId
+    )
+
+    if ($PSVersionTable.PSVersion.Major -lt 7) {
+        throw "upload-attachment requires PowerShell 7 or later (pwsh)."
+    }
+
+    $headers = Get-WikiHeaders
+    $headers.Remove("Content-Type")
+    $headers["X-Atlassian-Token"] = "no-check"
+
+    $path = "/content/$ContentId/child/attachment"
+    if (-not [string]::IsNullOrWhiteSpace($AttachmentId)) {
+        $path += "/$AttachmentId/data"
+    }
+
+    $params = @{
+        Method = "POST"
+        Uri = (Get-WikiApiRoot) + $path
+        Headers = $headers
+        Form = @{
+            file = Get-Item -LiteralPath $FilePath
+            minorEdit = "true"
+        }
+        ErrorAction = "Stop"
+    }
+
+    if ((Get-Command Invoke-RestMethod).Parameters.ContainsKey("SslProtocol")) {
+        $params["SslProtocol"] = "Tls12"
+    }
+
+    try {
+        return Invoke-RestMethod @params
+    }
+    catch {
+        throw "Wiki API upload failed. Path=$path Error=$($_.Exception.Message)"
+    }
+}
+
+$script:ExitCode = 0
 
 try {
     switch ($Command) {
@@ -934,8 +1081,72 @@ try {
                 confirmed = $confirmed
             } | ConvertTo-Json -Depth 20
         }
+
+        "check-body" {
+            if ([string]::IsNullOrWhiteSpace($BodyFile)) {
+                throw "BodyFile is required for check-body."
+            }
+            if (-not (Test-Path -LiteralPath $BodyFile)) {
+                throw "BodyFile does not exist: $BodyFile"
+            }
+
+            $result = Test-WikiStorageBody -Path $BodyFile
+            $result | ConvertTo-Json -Depth 10
+            if (-not $result.valid) {
+                $script:ExitCode = 1
+            }
+        }
+
+        "upload-attachment" {
+            if ([string]::IsNullOrWhiteSpace($PageId)) {
+                throw "PageId is required for upload-attachment."
+            }
+            if ([string]::IsNullOrWhiteSpace($File)) {
+                throw "File is required for upload-attachment."
+            }
+            if (-not (Test-Path -LiteralPath $File -PathType Leaf)) {
+                throw "File does not exist: $File"
+            }
+
+            $fileItem = Get-Item -LiteralPath $File
+            $existing = @(Find-WikiAttachment -ContentId $PageId -FileName $fileItem.Name)
+            $attachmentId = $null
+            $action = "create"
+            if ($existing.Count -gt 0) {
+                $attachmentId = [string]$existing[0].id
+                $action = "update"
+            }
+
+            $plan = [pscustomobject]@{
+                pageId = $PageId
+                file = $fileItem.FullName
+                fileName = $fileItem.Name
+                size = $fileItem.Length
+                action = $action
+                attachmentId = $attachmentId
+            }
+
+            if (-not $Write) {
+                Write-Output "Dry-run only. Add -Write to upload the attachment."
+                $plan | ConvertTo-Json -Depth 5
+                return
+            }
+
+            $result = Invoke-WikiAttachmentUpload -ContentId $PageId -FilePath $fileItem.FullName -AttachmentId $attachmentId
+            $confirmed = @(Find-WikiAttachment -ContentId $PageId -FileName $fileItem.Name)
+            if ($confirmed.Count -eq 0) {
+                throw "Attachment upload returned, but the attachment was not found. PageId=$PageId FileName=$($fileItem.Name)"
+            }
+            [pscustomobject]@{
+                plan = $plan
+                uploaded = $result
+                confirmed = $confirmed
+            } | ConvertTo-Json -Depth 20
+        }
     }
 }
 finally {
     Restore-TemporaryEnv
 }
+
+exit $script:ExitCode

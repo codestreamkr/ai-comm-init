@@ -1,6 +1,6 @@
 ---
 name: ct-wiki-api
-description: 사용자가 `$ct-wiki-api`를 명시적으로 호출하면 사용한다. 포함된 PowerShell 도구와 환경변수로 Confluence REST API 호환 위키를 검색, 조회, 저장한다. 사용자가 명시한 변경도 실행한다.
+description: 사용자가 `$ct-wiki-api`를 명시적으로 호출하면 사용한다. 포함된 PowerShell 도구와 환경변수로 Confluence REST API 호환 위키를 검색, 조회, 저장한다. Markdown 문서를 storage 형식으로 바꿔 게시한다. 사용자가 명시한 변경도 실행한다.
 argument-hint: "<요청>"
 disable-model-invocation: true
 ---
@@ -32,8 +32,44 @@ disable-model-invocation: true
 - 원문 저장: `save-page -PageId`
 - 댓글 저장: `save-comments`
 - 페이지 생성·수정: `create-page`, `update-page`
+- storage 본문 검사: `check-body -BodyFile`
+- 첨부 업로드·갱신: `upload-attachment -PageId -File`
 
 page id나 URL의 단순 조회에는 검색을 쓰지 않는다. `get-page`를 사용한다. 검색 결과가 여러 개이면 제목, Space, page id로 구분한다.
+
+## Markdown 게시
+
+`.md` 파일 게시를 요청받으면 아래 순서로 실행한다.
+변환 규칙은 `references/md-to-storage.md`를 따른다.
+
+1. `.md` 원본과 대상 페이지를 확인한다.
+   대상은 부모 page id, Space, 또는 수정할 page id다.
+2. 임시 디렉터리 `.wiki/work/<문서명>/`을 만든다.
+3. ` ```mermaid ` 블록마다 `mmdc`로 PNG를 만든다.
+4. 대응표로 storage XHTML을 만들고 `body.storage.html`로 저장한다.
+   문서 내용을 보고 `toc` 같은 매크로를 고른다.
+   다른 `.md` 링크는 같은 디렉터리의 `wiki-pages.md`로 페이지를 찾는다.
+5. `check-body`를 실행한다. 문제가 있으면 고치고 다시 검사한다.
+6. `create-page` 또는 `update-page`를 dry-run으로 실행한다.
+   dry-run 결과와 첨부할 PNG 목록을 보고한다.
+   `wiki-pages.md`에 없는 링크의 페이지 후보도 보고한다.
+7. 사용자가 승인하면 페이지를 `-Write`로 반영한다.
+8. PNG마다 `upload-attachment`를 dry-run으로 실행한 뒤 `-Write`로 업로드한다.
+   신규 페이지는 7단계에서 받은 page id를 쓴다.
+9. `get-page`와 `get-attachments`로 본문과 첨부를 다시 확인한다.
+10. 임시 디렉터리를 삭제한다.
+
+임시 디렉터리는 상황에 따라 처리한다.
+
+| 상황 | 처리 |
+|---|---|
+| 반영·첨부·재조회 성공 | 삭제 |
+| 사용자가 게시 취소 | 삭제 |
+| 승인 대기 | 유지 |
+| 반영·첨부 실패 | 유지하고 경로 보고 |
+
+- `.md` 원본은 지우지 않는다.
+- PNG를 만들지 못하면 그 다이어그램을 `code` 매크로로 표시한다. 실패 원인을 보고한다.
 
 ## 변경 안전
 
@@ -68,3 +104,36 @@ page id나 URL의 단순 조회에는 검색을 쓰지 않는다. `get-page`를 
 - 명령
 - 대상
 - dry-run·반영 결과
+- 첨부 결과 (Markdown 게시일 때)
+- 임시 디렉터리 삭제 여부 (Markdown 게시일 때)
+
+## 예시
+
+<example>
+입력: `/ct-wiki-api docs/order-flow.md를 349474638 아래에 새 페이지로 올려줘`
+
+출력:
+- `mermaid` 블록 2개를 `order-flow-diagram-1.png`, `order-flow-diagram-2.png`로 변환한다.
+- `.wiki/work/order-flow/body.storage.html`을 만들고 `check-body`를 통과시킨다.
+- `create-page -ParentId 349474638` dry-run 결과와 첨부 목록을 보고하고 승인을 기다린다.
+- 승인 후 페이지 생성 → 첨부 2개 업로드 → 재조회 → 임시 디렉터리 삭제.
+</example>
+
+<example>
+입력: `/ct-wiki-api docs/order-flow.md 내용으로 231796715 페이지를 갱신해줘`
+
+출력:
+- 같은 파일명으로 PNG를 다시 만든다.
+- `update-page -PageId 231796715` dry-run 결과를 보고한다.
+- 승인 후 반영하고, `upload-attachment`가 `action: update`로 기존 첨부를 갱신한다.
+- 재조회로 version 증가와 첨부 version을 확인한 뒤 임시 디렉터리를 삭제한다.
+</example>
+
+<example>
+입력: `/ct-wiki-api docs/batch.md를 BATCH Space에 올려줘` (`PUPPETEER_EXECUTABLE_PATH` 없음)
+
+출력:
+- `mmdc` 변환이 실패한다.
+- 다이어그램을 `code` 매크로로 표시하고 실패 원인을 보고한다.
+- 나머지 절차는 같다. 첨부 업로드 단계는 건너뛴다.
+</example>
