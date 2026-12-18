@@ -1,6 +1,6 @@
 # common Markdown → Confluence storage 대응표
 
-`ct-docs-md-create`가 만든 common Markdown을 storage XHTML로 바꿀 때 이 표를 따른다.
+[md-format.md](../../ct-docs-md-create/references/md-format.md) 포맷의 Markdown을 storage XHTML로 바꿀 때 이 표를 따른다.
 
 ## 블록 요소
 
