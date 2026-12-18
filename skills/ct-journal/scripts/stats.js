@@ -7,7 +7,8 @@
 const fs = require('fs');
 const path = require('path');
 
-const TYPES = ['왜', '만약', '어디'];
+// '만약', '어디'는 예전 기록의 유형이다. 새 기록에는 쓰지 않는다.
+const TYPES = ['역할', '변화', '영향', '왜', '만약', '어디'];
 const VERDICTS = ['정답', '재질문 후 정답', '오답'];
 const ADR_VERDICTS = ['확정', '폐기', '보류'];
 const DEBT_ACTIONS = ['추가', '해소'];
